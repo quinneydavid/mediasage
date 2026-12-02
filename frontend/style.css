@@ -3677,3 +3677,34 @@ body.no-scroll {
 .dw-inline input[type="time"] {
     color-scheme: dark;
 }
+
+.dw-inline span {
+    align-self: center;
+}
+
+#dw-listener-days {
+    flex: 0 0 4.5rem;
+}
+
+.dw-listener-list {
+    overflow-x: auto;
+    margin-bottom: var(--spacing-sm);
+}
+
+.dw-listener-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.9rem;
+}
+
+.dw-listener-table th,
+.dw-listener-table td {
+    padding: 0.35rem 0.5rem;
+    text-align: left;
+    border-bottom: 1px solid var(--border);
+}
+
+.dw-listener-table .btn {
+    padding: 0.25rem 0.6rem;
+    font-size: 0.8rem;
+}

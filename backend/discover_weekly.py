@@ -9,6 +9,9 @@ A run:
 
 Every candidate carries an id (A12, T345) that the LLM must echo back, so 100 % of picks map to library tracks.
 Feedback comes from the cache too: picks that were played since boost their artists, low ratings block them.
+
+Optionally (Plex) the other people on the server ("listeners") get their own playlist in their own account, built
+from their own play history; see backend/dw_listeners.py. Runs without an account id are the server owner's.
 """
 
 from __future__ import annotations
@@ -24,7 +27,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
-from backend import library_cache
+from backend import dw_listeners, library_cache
 from backend.config import load_user_yaml_config, save_user_config
 from backend.lastfm import LastFmClient, LastFmError
 from backend.llm_client import get_llm_client, get_model_context_limit
@@ -49,6 +52,8 @@ MIN_TRACK_MS, MAX_TRACK_MS = 60_000, 15 * 60_000
 _run_lock = threading.Lock()
 _running = False
 _last_attempt: dict[str, Any] = {"at": None, "error": None}
+_listeners_slot: datetime | None = None     # the weekly slot whose listener pass has run (in this process)
+ALL_ACCOUNTS = "*"
 
 
 # =============================================================================
@@ -69,6 +74,10 @@ ENV = {
     "next_theme": "DISCOVER_WEEKLY_NEXT_THEME",
     "lastfm_user": "LASTFM_USER",
     "lastfm_api_key": "LASTFM_API_KEY",
+    "listeners": "DISCOVER_WEEKLY_LISTENERS",
+    "listener_days": "DISCOVER_WEEKLY_LISTENER_DAYS",
+    "listener_overrides": "DISCOVER_WEEKLY_LISTENER_OVERRIDES",
+    "listener_lastfm": "DISCOVER_WEEKLY_LISTENER_LASTFM",
 }
 
 
@@ -87,6 +96,10 @@ class Settings:
     next_theme: str = ""            # the listener's wish for the next run's theme (used once)
     lastfm_user: str = ""
     lastfm_api_key: str = ""
+    listeners: str = "off"          # off | active = also a playlist for each other Plex user who listened lately
+    listener_days: int = 7          # "lately": music plays within this many days before the run
+    listener_overrides: str = ""    # "name=always, name=never" (Plex user names)
+    listener_lastfm: str = ""       # "name=lastfm_user, ..." - a listener's own Last.fm (taste); optional
     env_locked: list[str] = field(default_factory=list)
 
     @property
@@ -102,6 +115,8 @@ class Settings:
             "max_per_artist": self.max_per_artist, "order_by_sound": self.order_by_sound,
             "theme_mode": self.theme_mode, "next_theme": self.next_theme,
             "lastfm_user": self.lastfm_user, "has_lastfm_api_key": bool(self.lastfm_api_key),
+            "listeners": self.listeners, "listener_days": self.listener_days,
+            "listener_overrides": self.listener_overrides, "listener_lastfm": self.listener_lastfm,
             "env_locked": self.env_locked,
         }
 
@@ -115,6 +130,21 @@ def _coerce(name: str, value: Any) -> Any:
         return max(1, min(5, int(value)))
     if name == "new_artist_share":
         return max(0.0, min(1.0, float(value)))
+    if name == "listener_days":
+        return max(1, min(90, int(value)))
+    if name == "listeners":
+        mode = str(value).strip().lower()
+        if mode not in ("off", "active"):
+            raise ValueError("listeners must be off or active")
+        return mode
+    if name == "listener_overrides":
+        pairs = dw_listeners.parse_pairs(str(value))
+        bad = [v for v in pairs.values() if v.lower() not in ("always", "never")]
+        if bad:
+            raise ValueError("listener overrides must be name=always or name=never")
+        return ", ".join(f"{k}={v.lower()}" for k, v in pairs.items())
+    if name == "listener_lastfm":
+        return ", ".join(f"{k}={v}" for k, v in dw_listeners.parse_pairs(str(value)).items())
     if name == "theme_mode":
         mode = str(value).strip().lower()
         if mode not in ("auto", "off"):
@@ -168,10 +198,13 @@ def save_settings(updates: dict[str, Any]) -> Settings:
         if name not in ENV or value is None or name in current.env_locked:
             continue
         clean[name] = _coerce(name, value)
-    if clean.get("next_theme") == "":   # an empty value is dropped by save_user_config: delete the key instead
-        clean.pop("next_theme")
+    cleared = [n for n in ("next_theme", "listener_overrides", "listener_lastfm") if clean.get(n) == ""]
+    if cleared:     # an empty value is dropped by save_user_config: delete the keys instead
         section = dict((load_user_yaml_config() or {}).get("discover_weekly") or {})
-        if section.pop("next_theme", None) is not None:
+        removed = [n for n in cleared if section.pop(n, None) is not None]
+        for n in cleared:
+            clean.pop(n)
+        if removed:
             _replace_section(section)
     if clean:
         save_user_config({"discover_weekly": clean})
@@ -202,20 +235,22 @@ def _ensure_tables(conn) -> None:
         conn.execute("ALTER TABLE discover_weekly_runs ADD COLUMN theme TEXT")
     except Exception:
         pass    # column exists
-    for col in ("archived_at", "archive_playlist_id"):
+    for col in ("archived_at", "archive_playlist_id", "account_id", "listener"):
         try:
             conn.execute(f"ALTER TABLE discover_weekly_runs ADD COLUMN {col} TEXT")
         except Exception:
             pass    # column exists
 
 
-def _record_start(trigger: str) -> int:
+def _record_start(trigger: str, listener: dw_listeners.Listener | None = None) -> int:
     conn = library_cache.ensure_db_initialized()
     try:
         _ensure_tables(conn)
         cur = conn.execute(
-            "INSERT INTO discover_weekly_runs (started_at, status, trigger) VALUES (?, 'running', ?)",
-            (_now().isoformat(), trigger),
+            "INSERT INTO discover_weekly_runs (started_at, status, trigger, account_id, listener) "
+            "VALUES (?, 'running', ?, ?, ?)",
+            (_now().isoformat(), trigger, str(listener.account_id) if listener else None,
+             listener.name if listener else None),
         )
         conn.commit()
         return cur.lastrowid
@@ -245,15 +280,19 @@ def _row_to_run(row) -> dict[str, Any]:
     return run
 
 
-def list_runs(limit: int = 10, status: str | None = None) -> list[dict[str, Any]]:
+def list_runs(limit: int = 10, status: str | None = None, account: str | int | None = None) -> list[dict[str, Any]]:
+    """Newest runs first. account: None = the server owner's runs, a listener's account id, or ALL_ACCOUNTS."""
     conn = library_cache.ensure_db_initialized()
     try:
         _ensure_tables(conn)
-        sql = "SELECT * FROM discover_weekly_runs"
-        args: tuple = ()
+        where, args = [], []
         if status:
-            sql += " WHERE status = ?"
-            args = (status,)
+            where.append("status = ?")
+            args.append(status)
+        if account != ALL_ACCOUNTS:
+            where.append("account_id IS ?")
+            args.append(None if account is None else str(account))
+        sql = "SELECT * FROM discover_weekly_runs" + (" WHERE " + " AND ".join(where) if where else "")
         rows = conn.execute(sql + " ORDER BY id DESC LIMIT ?", (*args, limit)).fetchall()
         return [_row_to_run(r) for r in rows]
     finally:
@@ -297,10 +336,8 @@ def next_scheduled_at(settings: Settings, now: datetime | None = None) -> dateti
     return last_scheduled_at(settings, now) + timedelta(days=7)
 
 
-def is_due(settings: Settings, now: datetime | None = None) -> bool:
-    """Enabled, past this week's slot, no successful run since, and not inside the retry backoff."""
-    if not settings.enabled or _running:
-        return False
+def owner_due(settings: Settings, now: datetime | None = None) -> bool:
+    """Past this week's slot, no successful owner run since, and not inside the retry backoff."""
     now = now or _now()
     slot = last_scheduled_at(settings, now)
     for run in list_runs(limit=1, status="success"):
@@ -311,6 +348,15 @@ def is_due(settings: Settings, now: datetime | None = None) -> bool:
         if now - attempt_at < timedelta(minutes=RETRY_MINUTES):
             return False
     return True
+
+
+def is_due(settings: Settings, now: datetime | None = None) -> bool:
+    """Enabled and the owner's playlist is due, or this week's listener pass hasn't run yet."""
+    if not settings.enabled or _running:
+        return False
+    if owner_due(settings, now):
+        return True
+    return settings.listeners == "active" and _listeners_slot != last_scheduled_at(settings, now)
 
 
 def status() -> dict[str, Any]:
@@ -326,7 +372,22 @@ def status() -> dict[str, Any]:
         "last_success_at": last_success["finished_at"] if last_success else None,
         "playlist_id": last_success["playlist_id"] if last_success else None,
         "recent_themes": [r["theme"]["name"] for r in list_runs(limit=8, status="success") if r.get("theme")][:6],
+        "listener_runs": listener_runs(),
     }
+
+
+def listener_runs(limit: int = 200) -> list[dict[str, Any]]:
+    """The latest run of each listener (no picks), newest first."""
+    seen: set[str] = set()
+    out = []
+    for run in list_runs(limit=limit, account=ALL_ACCOUNTS):
+        if not run.get("account_id") or run["account_id"] in seen:
+            continue
+        seen.add(run["account_id"])
+        out.append({k: run.get(k) for k in ("listener", "account_id", "status", "started_at", "finished_at",
+                                            "title", "error", "playlist_id", "trigger")}
+                   | {"tracks": len(run["picks"]), "theme": (run.get("theme") or {}).get("name")})
+    return out
 
 
 # =============================================================================
@@ -364,8 +425,12 @@ class LibraryView:
     views: dict[str, int] = field(default_factory=dict)             # rating_key -> view count (picked tracks)
 
 
-def load_library(now: datetime | None = None, watch_keys: set[str] | None = None) -> LibraryView:
+def load_library(now: datetime | None = None, watch_keys: set[str] | None = None,
+                 account_id: int | None = None) -> LibraryView:
+    """The library as one listener sees it: the owner's plays and ratings from the cache, or (account_id) a
+    listener's own plays from their synced history (listeners' ratings aren't known, so none are used)."""
     view = LibraryView()
+    overlay = dw_listeners.plays_for(account_id) if account_id is not None else None
     recent_cutoff = ((now or _now()) - timedelta(days=RECENT_DAYS)).isoformat()
     watch_keys = watch_keys or set()
     conn = library_cache.ensure_db_initialized()
@@ -381,7 +446,10 @@ def load_library(now: datetime | None = None, watch_keys: set[str] | None = None
             if not key:
                 continue
             view.artist_names.setdefault(key, artist)
-            plays = r["view_count"] or 0
+            plays, last, rating = r["view_count"] or 0, r["last_viewed_at"] or "", r["user_rating"]
+            if overlay is not None:
+                plays, last = overlay.get(r["rating_key"], (0, None))
+                last, rating = last or "", None
             genres = json.loads(r["genres"]) if r["genres"] else []
             gcount = view.artist_genres.setdefault(key, Counter())
             gcount.update(genres)
@@ -389,17 +457,16 @@ def load_library(now: datetime | None = None, watch_keys: set[str] | None = None
                 view.artist_years.setdefault(key, []).append(r["year"])
             if r["rating_key"] in watch_keys:
                 view.views[r["rating_key"]] = plays
-                if r["user_rating"]:
-                    view.ratings[r["rating_key"]] = r["user_rating"]
+                if rating:
+                    view.ratings[r["rating_key"]] = rating
             if plays:
                 view.artist_plays[key] += plays
                 view.album_plays[(key, r["album"])] += plays
                 view.genre_weight.update({g: plays for g in genres})
-                last = r["last_viewed_at"] or ""
                 if last >= recent_cutoff:
                     view.artist_recent[key] += plays
                     recent.append({"artist": artist, "title": r["title"], "last": last})
-                if (r["user_rating"] or 0) >= 8:
+                if (rating or 0) >= 8:
                     view.loved_tracks.append({"artist": artist, "title": r["title"]})
                 continue
             if r["is_live"]:
@@ -462,11 +529,12 @@ class Profile:
         return "\n".join(parts)
 
 
-def _previous_picks(weeks: int = 8, before: datetime | None = None) -> list[dict[str, Any]]:
+def _previous_picks(weeks: int = 8, before: datetime | None = None,
+                    account: int | None = None) -> list[dict[str, Any]]:
     """Picks of earlier weeks. Runs since `before` (this week's slot) are left out: a regeneration replaces this
     week's playlist, so its artists must not be rested as if they were last week's."""
     picks = []
-    for run in list_runs(limit=weeks + 5, status="success"):
+    for run in list_runs(limit=weeks + 5, status="success", account=account):
         if before and datetime.fromisoformat(run["started_at"]) >= before:
             continue
         picks.extend(run["picks"])
@@ -489,11 +557,14 @@ def build_profile(view: LibraryView, settings: Settings, lastfm: LastFmClient | 
     similar: dict[str, tuple[float, str]] = {}
     if lastfm:
         try:
-            lf_recent = [a for a, _ in lastfm.top_artists("3month", 50)]
-            lf_year = [a for a, _ in lastfm.top_artists("12month", 50)]
-            lf_overall = [a for a, _ in lastfm.top_artists("overall", 50)]
-            known |= {_artist_key(a) for a in lastfm.known_artists()}
-            seeds = list(dict.fromkeys(lf_recent[:12] + recent[:8] + lf_year[:8]))[:25]
+            if lastfm.user:     # the listener's own scrobbles (taste); without a user only artist facts are used
+                lf_recent = [a for a, _ in lastfm.top_artists("3month", 50)]
+                lf_year = [a for a, _ in lastfm.top_artists("12month", 50)]
+                lf_overall = [a for a, _ in lastfm.top_artists("overall", 50)]
+                known |= {_artist_key(a) for a in lastfm.known_artists()}
+                seeds = list(dict.fromkeys(lf_recent[:12] + recent[:8] + lf_year[:8]))[:25]
+            else:
+                seeds = list(dict.fromkeys(recent[:15] + top[:15]))[:25]
             for seed in seeds:
                 for name, match in lastfm.similar_artists(_primary_artist(seed), 60):
                     key = _artist_key(name)
@@ -812,7 +883,7 @@ def pick_theme(llm: Any, view: LibraryView, profile: Profile, lastfm: LastFmClie
         if key not in SKIP_ARTISTS:
             weights[key] = view.artist_recent.get(key, 0) * 3 + min(plays, 200)
     try:
-        for name, plays in lastfm.top_artists("3month", 50):
+        for name, plays in (lastfm.top_artists("3month", 50) if lastfm.user else []):
             key = _artist_key(name)
             names.setdefault(key, name)
             weights[key] = weights.get(key, 0) + plays
@@ -870,16 +941,30 @@ def _fallback_reason(cand: ArtistCandidate | None, theme: Theme | None) -> str:
     return f"{base}{tail}{', for this week' + chr(39) + 's ' + theme.name if theme else ''}."
 
 
-def _lastfm_client(settings: Settings) -> LastFmClient | None:
-    return LastFmClient(settings.lastfm_api_key, settings.lastfm_user) if settings.lastfm_enabled else None
+def _lastfm_client(settings: Settings, listener: dw_listeners.Listener | None = None) -> LastFmClient | None:
+    """The owner: Last.fm when user and key are set. A listener: the shared key for artist facts (tags, similar
+    artists, top tracks), with their own Last.fm user only when one is set for them - never the owner's scrobbles."""
+    if listener is None:
+        return LastFmClient(settings.lastfm_api_key, settings.lastfm_user) if settings.lastfm_enabled else None
+    if not settings.lastfm_api_key:
+        return None
+    user = dw_listeners.parse_pairs(settings.listener_lastfm).get(listener.name.lower(), "")
+    return LastFmClient(settings.lastfm_api_key, user)
 
 
 def generate(settings: Settings, media_client: Any, now: datetime | None = None,
              rng: random.Random | None = None, on_progress: Callable[[str], None] | None = None,
-             theme_request: str | None = None) -> dict[str, Any]:
-    """Build this week's playlist and publish it. Returns the run's fields (raises on failure)."""
+             theme_request: str | None = None, listener: dw_listeners.Listener | None = None,
+             publish_client: Any = None) -> dict[str, Any]:
+    """Build this week's playlist and publish it. Returns the run's fields (raises on failure).
+
+    listener: build it for another Plex user from their own plays, and publish it with publish_client (a client
+    acting as that user, so the playlist lands in their account).
+    """
     rng = rng or random.Random()
-    say = on_progress or (lambda msg: logger.info("Discover Weekly: %s", msg))
+    who = f" [{listener.name}]" if listener else ""
+    say = on_progress or (lambda msg: logger.info("Discover Weekly%s: %s", who, msg))
+    account = listener.account_id if listener else None
     llm = get_llm_client()
     if not llm:
         raise RuntimeError("no AI provider configured")
@@ -887,10 +972,11 @@ def generate(settings: Settings, media_client: Any, now: datetime | None = None,
         raise RuntimeError("the library cache is empty")
 
     slot = last_scheduled_at(settings, now)
-    previous = _previous_picks(before=slot)
+    previous = _previous_picks(before=slot, account=account)
     say("reading the library")
-    view = load_library(now, watch_keys={p["rating_key"] for p in previous if p.get("rating_key")})
-    lastfm = _lastfm_client(settings)
+    view = load_library(now, watch_keys={p["rating_key"] for p in previous if p.get("rating_key")},
+                        account_id=account)
+    lastfm = _lastfm_client(settings, listener)
     say("building the taste profile" + (" (with Last.fm)" if lastfm else ""))
     profile = build_profile(view, settings, lastfm, previous)
 
@@ -899,7 +985,7 @@ def generate(settings: Settings, media_client: Any, now: datetime | None = None,
     theme, fit, tags_by_key, resp_theme = None, None, None, None
     requested = (theme_request or settings.next_theme or "").strip() or None
     if lastfm and (settings.theme_mode == "auto" or requested):
-        recent = [r["theme"]["name"] for r in list_runs(limit=RECENT_THEMES + 5, status="success")
+        recent = [r["theme"]["name"] for r in list_runs(limit=RECENT_THEMES + 5, status="success", account=account)
                   if r.get("theme") and datetime.fromisoformat(r["started_at"]) < slot][:RECENT_THEMES]
         theme, fit, tags_by_key, resp_theme = pick_theme(llm, view, profile, lastfm, settings, requested, recent,
                                                          budget, rng, say)
@@ -973,11 +1059,12 @@ def generate(settings: Settings, media_client: Any, now: datetime | None = None,
         })
     theme_part = f" - this week: {theme.name}" if theme else ""
     description = f"{title}{theme_part} - week of {week}. {intro}".strip()
-    if settings.archive_title:
+    if settings.archive_title and not listener:
         say("archiving last week's playlist")
         archive_previous(media_client, settings, now)
     say(f"publishing {len(picks)} tracks")
-    playlist_id = publish(media_client, settings.playlist_title, [p["rating_key"] for p in picks], description)
+    playlist_id = publish(publish_client or media_client, settings.playlist_title, [p["rating_key"] for p in picks],
+                          description, account=account)
 
     model_tracks = [Track(rating_key=t["rating_key"], title=t["title"], artist=t["artist"], album=t["album"],
                           duration_ms=t["duration_ms"] or 0, year=t["year"], genres=t["genres"],
@@ -991,16 +1078,24 @@ def generate(settings: Settings, media_client: Any, now: datetime | None = None,
     )
     result_id = None
     try:
+        if listener:    # the history page is the owner's
+            raise _SkipHistory
         result_id = library_cache.save_result(
             result_type=RESULT_TYPE, title=title, prompt=f"{settings.playlist_title} - week of {week}",
             snapshot=snapshot.model_dump(mode="json"), track_count=len(picks),
             art_rating_key=picks[0]["rating_key"],
             subtitle=f"{settings.playlist_title} · {(theme.name + ' · ') if theme else ''}{week} · {len(picks)} tracks",
         )
+    except _SkipHistory:
+        pass
     except Exception as e:      # history is a nicety; the playlist is already published
         logger.warning("Discover Weekly: could not save to history: %s", e)
     return {"playlist_id": playlist_id, "title": title, "intro": intro, "picks": picks, "result_id": result_id,
             "tokens": tokens, "theme": theme.to_dict() if theme else None}
+
+
+class _SkipHistory(Exception):
+    pass
 
 
 def _archive_playlist_id() -> str | None:
@@ -1054,9 +1149,11 @@ def archive_previous(media_client: Any, settings: Settings, now: datetime | None
     return len(keys)
 
 
-def publish(media_client: Any, playlist_title: str, rating_keys: list[str], description: str) -> str:
+def publish(media_client: Any, playlist_title: str, rating_keys: list[str], description: str,
+            account: int | None = None) -> str:
     """Replace the tracks of the Discover Weekly playlist, creating it when it doesn't exist (any more)."""
-    previous_id = next((r["playlist_id"] for r in list_runs(limit=5, status="success") if r["playlist_id"]), None)
+    previous_id = next((r["playlist_id"] for r in list_runs(limit=5, status="success", account=account)
+                        if r["playlist_id"]), None)
     if previous_id:
         result = media_client.update_playlist(previous_id, rating_keys, mode="replace", description=description)
         if result.get("success"):
@@ -1069,20 +1166,41 @@ def publish(media_client: Any, playlist_title: str, rating_keys: list[str], desc
     return str(result.get("playlist_id"))
 
 
-def run(media_client: Any, trigger: str = "schedule", theme: str | None = None) -> dict[str, Any]:
-    """Run once (blocking). Only one run at a time; the outcome is recorded either way.
+def run(media_client: Any, trigger: str = "schedule", theme: str | None = None, owner: bool = True,
+        listeners: str | None = None, only: str | None = None) -> dict[str, Any]:
+    """Run once (blocking). Only one run at a time; every playlist's outcome is recorded either way.
 
-    theme: the listener's wish for this run's theme (otherwise the saved next_theme, otherwise automatic).
+    theme: the owner's wish for this run's theme (otherwise the saved next_theme, otherwise automatic).
+    A scheduled run decides itself: the owner's playlist when it is due, then this week's listener pass when
+    listeners are on. Manual runs: owner=True/False, listeners "active" (listened lately) or "all" (anyone who
+    ever played music), only = one listener's Plex name.
     """
     global _running
     with _run_lock:
         if _running:
             return {"success": False, "error": "Discover Weekly is already running"}
         _running = True
+    try:
+        settings = load_settings()
+        if trigger == "schedule":
+            owner = owner_due(settings)
+            pending = settings.listeners == "active" and _listeners_slot != last_scheduled_at(settings)
+            listeners = "active" if pending else None
+        result: dict[str, Any] = {"success": True}
+        if owner:
+            result = _run_owner(media_client, settings, trigger, theme)
+        if listeners:
+            result["listeners"] = _run_listeners(media_client, settings, trigger, listeners, only)
+        return result
+    finally:
+        with _run_lock:
+            _running = False
+
+
+def _run_owner(media_client: Any, settings: Settings, trigger: str, theme: str | None) -> dict[str, Any]:
     run_id = _record_start(trigger)
     _last_attempt.update(at=_now(), error=None)
     try:
-        settings = load_settings()
         if not media_client or not media_client.is_connected():
             raise RuntimeError("media server not connected")
         out = generate(settings, media_client, theme_request=theme)
@@ -1098,9 +1216,82 @@ def run(media_client: Any, trigger: str = "schedule", theme: str | None = None) 
         _last_attempt["error"] = str(e)
         _record_end(run_id, status="error", error=str(e))
         return {"success": False, "error": str(e)}
-    finally:
-        with _run_lock:
-            _running = False
+
+
+def select_listeners(found: list[dw_listeners.Listener], everyone: list[dw_listeners.Listener], overrides: dict[str, str],
+                     only: str | None = None) -> list[dw_listeners.Listener]:
+    """Who gets a playlist: `found` (listened lately) minus 'never', plus 'always' from everyone; or just `only`."""
+    if only:
+        return [x for x in everyone if x.name.lower() == only.strip().lower()]
+    chosen = {x.account_id: x for x in found if overrides.get(x.name.lower()) != "never"}
+    for x in everyone:
+        if overrides.get(x.name.lower()) == "always":
+            chosen.setdefault(x.account_id, x)
+    return list(chosen.values())
+
+
+def preview_listeners(media_client: Any) -> dict[str, Any]:
+    """Every other account that ever played music, with when, and whether the next scheduled run includes them."""
+    settings = load_settings()
+    overrides = dw_listeners.parse_pairs(settings.listener_overrides)
+    lastfm = dw_listeners.parse_pairs(settings.listener_lastfm)
+    everyone = dw_listeners.list_listeners(media_client, None)
+    cutoff = _now() - timedelta(days=settings.listener_days)
+    found = [x for x in everyone if x.last_played and x.last_played >= cutoff]
+    chosen = {x.account_id for x in select_listeners(found, everyone, overrides)}
+    return {"days": settings.listener_days, "listeners": [
+        {"name": x.name, "account_id": x.account_id,
+         "last_played": x.last_played.isoformat() if x.last_played else None,
+         "active": x in found, "override": overrides.get(x.name.lower(), ""),
+         "lastfm_user": lastfm.get(x.name.lower(), ""),
+         "next_run": settings.listeners == "active" and x.account_id in chosen} for x in everyone]}
+
+
+def _run_listeners(media_client: Any, settings: Settings, trigger: str, scope: str,
+                   only: str | None) -> list[dict[str, Any]]:
+    """One playlist per selected listener, one after the other; a failure for one doesn't stop the others.
+    A scheduled pass tries each listener once per week (a failed one waits for next week or a manual run)."""
+    global _listeners_slot
+    slot = last_scheduled_at(settings)
+    overrides = dw_listeners.parse_pairs(settings.listener_overrides)
+    try:
+        if not media_client or not media_client.is_connected():
+            raise RuntimeError("media server not connected")
+        everyone = dw_listeners.list_listeners(media_client, None)
+        found = everyone if scope == "all" else dw_listeners.list_listeners(media_client, settings.listener_days)
+    except Exception as e:
+        logger.exception("Discover Weekly: could not list the server's listeners")
+        return [{"success": False, "error": f"could not list listeners: {e}"}]
+    chosen = select_listeners(found, everyone, overrides, only)
+    logger.info("Discover Weekly: %d listener playlist(s) to make (%s)", len(chosen),
+                ", ".join(x.name for x in chosen) or "none")
+    results = []
+    for listener in chosen:
+        if trigger == "schedule" and any(datetime.fromisoformat(r["started_at"]) >= slot
+                                         for r in list_runs(limit=1, account=listener.account_id)):
+            continue
+        results.append(_run_listener(media_client, settings, listener, trigger))
+    if trigger == "schedule":
+        _listeners_slot = slot
+    return results
+
+
+def _run_listener(media_client: Any, settings: Settings, listener: dw_listeners.Listener, trigger: str) -> dict[str, Any]:
+    run_id = _record_start(trigger, listener)
+    try:
+        tracks = dw_listeners.sync_plays(media_client, listener.account_id)
+        logger.info("Discover Weekly [%s]: %d played tracks in their history", listener.name, tracks)
+        own = dw_listeners.listener_client(media_client, listener)
+        out = generate(settings, media_client, listener=listener, publish_client=own)
+        _record_end(run_id, status="success", playlist_id=out["playlist_id"], title=out["title"],
+                    intro=out["intro"], picks=out["picks"], theme=out["theme"])
+        logger.info("Discover Weekly [%s]: published '%s' (%d tracks)", listener.name, out["title"],
+                    len(out["picks"]))
+        return {"success": True, "listener": listener.name, "title": out["title"], "tracks": len(out["picks"])}
+    except Exception as e:
+        logger.exception("Discover Weekly [%s] failed", listener.name)
+        _record_end(run_id, status="error", error=str(e))
+        return {"success": False, "listener": listener.name, "error": str(e)}
 
 
 def startup() -> None:

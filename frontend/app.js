@@ -2930,6 +2930,13 @@ function setupEventListeners() {
     document.getElementById('save-settings-btn').addEventListener('click', handleSaveSettings);
     document.getElementById('dw-save-btn').addEventListener('click', saveDiscoverWeekly);
     document.getElementById('dw-run-btn').addEventListener('click', runDiscoverWeekly);
+    document.getElementById('dw-listeners-show-btn').addEventListener('click', loadDwListeners);
+    document.getElementById('dw-listeners-run-btn').addEventListener('click', () => runDwListeners('active'));
+    document.getElementById('dw-listeners-all-btn').addEventListener('click', () => runDwListeners('all'));
+    document.getElementById('dw-listener-list').addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-dw-listener]');
+        if (btn) runDwListeners('all', btn.dataset.dwListener);
+    });
 
     // Success modal - Start New Playlist
     document.getElementById('new-playlist-btn').addEventListener('click', hideSuccessModal);
@@ -3476,7 +3483,8 @@ const DW_FIELDS = {
     enabled: 'dw-enabled', day: 'dw-day', time: 'dw-time', track_count: 'dw-track-count',
     new_artist_share: 'dw-new-share', max_per_artist: 'dw-max-per-artist', order_by_sound: 'dw-order-by-sound', theme_mode: 'dw-theme-mode', next_theme: 'dw-next-theme',
     playlist_title: 'dw-title', archive_title: 'dw-archive', lastfm_user: 'dw-lastfm-user',
-    lastfm_api_key: 'dw-lastfm-key',
+    lastfm_api_key: 'dw-lastfm-key', listeners: 'dw-listeners', listener_days: 'dw-listener-days',
+    listener_overrides: 'dw-listener-overrides', listener_lastfm: 'dw-listener-lastfm',
 };
 
 function renderDiscoverWeekly(data) {
@@ -3493,6 +3501,10 @@ function renderDiscoverWeekly(data) {
     document.getElementById('dw-title').value = s.playlist_title;
     document.getElementById('dw-archive').value = s.archive_title || '';
     document.getElementById('dw-lastfm-user').value = s.lastfm_user || '';
+    document.getElementById('dw-listeners').value = s.listeners || 'off';
+    document.getElementById('dw-listener-days').value = s.listener_days || 7;
+    document.getElementById('dw-listener-overrides').value = s.listener_overrides || '';
+    document.getElementById('dw-listener-lastfm').value = s.listener_lastfm || '';
     const key = document.getElementById('dw-lastfm-key');
     key.value = '';
     key.placeholder = s.has_lastfm_api_key ? 'Saved (leave empty to keep)' : 'From last.fm/api/account/create';
@@ -3519,8 +3531,16 @@ function renderDiscoverWeekly(data) {
     if (data.recent_themes && data.recent_themes.length > 1) {
         parts.push(`Recent themes: ${data.recent_themes.slice(1).join(', ')}.`);
     }
+    const runs = data.listener_runs || [];
+    if (runs.length) {
+        const ok = runs.filter(r => r.status === 'success').length;
+        const failed = runs.filter(r => r.status === 'error').map(r => r.listener);
+        parts.push(`Listeners: ${ok} of ${runs.length} latest playlists made${failed.length ? ` (failed: ${failed.join(', ')})` : ''}.`);
+    }
     document.getElementById('dw-status').textContent = parts.join(' ');
-    document.getElementById('dw-run-btn').disabled = data.running;
+    for (const id of ['dw-run-btn', 'dw-listeners-run-btn', 'dw-listeners-all-btn']) {
+        document.getElementById(id).disabled = data.running;
+    }
 
     clearTimeout(_dwPollTimer);
     if (data.running) _dwPollTimer = setTimeout(loadDiscoverWeekly, 5000);
@@ -3549,6 +3569,10 @@ async function saveDiscoverWeekly() {
         playlist_title: document.getElementById('dw-title').value.trim(),
         archive_title: document.getElementById('dw-archive').value.trim(),
         lastfm_user: document.getElementById('dw-lastfm-user').value.trim(),
+        listeners: document.getElementById('dw-listeners').value,
+        listener_days: parseInt(document.getElementById('dw-listener-days').value, 10),
+        listener_overrides: document.getElementById('dw-listener-overrides').value.trim(),
+        listener_lastfm: document.getElementById('dw-listener-lastfm').value.trim(),
     };
     const key = document.getElementById('dw-lastfm-key').value.trim();
     if (key) body.lastfm_api_key = key;
@@ -3572,6 +3596,47 @@ async function runDiscoverWeekly() {
         if (!resp.ok) throw new Error(data.detail || 'Failed to start');
         showSuccess(data.message);
         loadDiscoverWeekly();
+    } catch (error) {
+        showError('Discover Weekly: ' + error.message);
+    }
+}
+
+async function loadDwListeners() {
+    const box = document.getElementById('dw-listener-list');
+    box.textContent = 'Reading play history…';
+    try {
+        const resp = await fetch('/api/discover-weekly/listeners');
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || 'Failed to load');
+        if (!data.listeners.length) {
+            box.textContent = 'Nobody else has played music on this server.';
+            return;
+        }
+        const rows = data.listeners.map(l => `
+            <tr>
+                <td>${escapeHtml(l.name)}</td>
+                <td>${l.last_played ? new Date(l.last_played).toLocaleDateString() : '-'}</td>
+                <td>${l.next_run ? 'yes' : 'no'}${l.override ? ` (${escapeHtml(l.override)})` : ''}</td>
+                <td><button class="btn btn-secondary btn-small" data-dw-listener="${escapeHtml(l.name)}">Make now</button></td>
+            </tr>`).join('');
+        box.innerHTML = `<table class="dw-listener-table">
+            <thead><tr><th>Listener</th><th>Last played</th><th>Next run</th><th></th></tr></thead>
+            <tbody>${rows}</tbody></table>`;
+    } catch (error) {
+        box.textContent = 'Listeners unavailable: ' + error.message;
+    }
+}
+
+async function runDwListeners(scope, name) {
+    const params = new URLSearchParams({ scope });
+    if (name) params.set('name', name);
+    try {
+        const resp = await fetch('/api/discover-weekly/listeners/run?' + params, { method: 'POST' });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || 'Failed to start');
+        showSuccess(data.message);
+        clearTimeout(_dwPollTimer);
+        _dwPollTimer = setTimeout(loadDiscoverWeekly, 1000);
     } catch (error) {
         showError('Discover Weekly: ' + error.message);
     }

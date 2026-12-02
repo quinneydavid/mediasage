@@ -382,8 +382,8 @@ class FakeLastFm:
     """Electronic artists are tagged electronic, the rest rock."""
     ELECTRONIC = {"overmono", "four tet", "burial", "bicep", "portishead"}
 
-    def __init__(self, *a, **k):
-        pass
+    def __init__(self, api_key="", user="listener", *a, **k):
+        self.user = user
 
     def top_artists(self, period="overall", limit=50, page=1):
         return [("Bicep", 40), ("Radiohead", 10)] if page == 1 else []
@@ -531,3 +531,88 @@ class TestArchive:
         out = dw.run(media, "manual")
         assert out["success"] is False and "archive" in out["error"]
         assert media.playlists["pl1"] == before                     # not replaced: nothing lost
+
+
+# ---------------------------------------------------------------------------- other listeners (Plex users)
+
+from backend import dw_listeners  # noqa: E402
+
+ANNA, BOB, GUEST = (dw_listeners.Listener(42, "Anna", None), dw_listeners.Listener(43, "Bob", None),
+                    dw_listeners.Listener(44, "Guest", None))
+
+
+def add_listener_plays(account_id, plays):
+    conn = library_cache.get_db_connection()
+    dw_listeners._ensure_table(conn)
+    now = datetime.now(timezone.utc).isoformat()
+    conn.executemany("INSERT INTO listener_plays VALUES (?, ?, ?, ?)", [(account_id, k, n, now) for k, n in plays])
+    conn.commit()
+    conn.close()
+
+
+class TestListeners:
+    def test_who_gets_a_playlist(self, user_yaml):
+        overrides = dw_listeners.parse_pairs("guest=never, Bob=always")
+        chosen = dw.select_listeners([ANNA, GUEST], [ANNA, BOB, GUEST], overrides)
+        assert {x.name for x in chosen} == {"Anna", "Bob"}          # active minus never, plus always
+        assert dw.select_listeners([], [ANNA, BOB], {}, only="bob") == [BOB]
+        with pytest.raises(ValueError):
+            dw.save_settings({"listener_overrides": "anna=sometimes"})
+
+    def test_never_played_means_by_that_listener(self, db):
+        add_tracks(sample_library())
+        add_listener_plays(42, [("Overmono0", 3), ("Overmono1", 1)])
+        view = dw.load_library(account_id=42)
+        assert dict(view.artist_plays) == {"overmono": 4}
+        assert len(view.unplayed["radiohead"]) == 7                 # the owner's plays don't count for Anna
+        assert [t["rating_key"] for t in view.unplayed["overmono"]] == ["Overmono2"]
+
+    def test_lastfm_shared_key_but_never_the_owners_scrobbles(self, user_yaml):
+        dw.save_settings({"lastfm_user": "owner_fm", "lastfm_api_key": "k" * 32, "listener_lastfm": "anna=anna_fm"})
+        settings = dw.load_settings()
+        assert dw._lastfm_client(settings).user == "owner_fm"
+        assert dw._lastfm_client(settings, ANNA).user == "anna_fm"
+        bob = dw._lastfm_client(settings, BOB)
+        assert bob.api_key == "k" * 32 and bob.user == ""
+
+    def test_each_listener_gets_their_own_playlist_and_failures_stay_apart(self, db, user_yaml, fake_llm,
+                                                                           monkeypatch):
+        add_tracks(sample_library())
+        add_listener_plays(42, [("rh0", 5)])
+        dw.save_settings({"enabled": True, "track_count": 5, "listeners": "active"})
+        annas_server = FakeMedia()
+
+        def listener_client(client, listener):
+            if listener.name == "Bob":
+                raise RuntimeError("no token for Bob")
+            return annas_server
+
+        monkeypatch.setattr(dw_listeners, "list_listeners", lambda client, days, now=None: [ANNA, BOB])
+        monkeypatch.setattr(dw_listeners, "sync_plays", lambda client, account_id: 1)
+        monkeypatch.setattr(dw_listeners, "listener_client", listener_client)
+        owner_server = FakeMedia()
+
+        out = dw.run(owner_server, "manual", owner=False, listeners="active")
+        results = {r["listener"]: r for r in out["listeners"]}
+        assert results["Anna"]["success"] and not results["Bob"]["success"]
+        assert len(annas_server.created) == 1 and not owner_server.created      # in Anna's account only
+        assert dw.list_runs(account=None) == []                                 # owner history untouched
+        assert {r["listener"]: r["status"] for r in dw.status()["listener_runs"]} == {"Anna": "success",
+                                                                                     "Bob": "error"}
+        assert dw.run(owner_server, "manual")["success"]                        # owner's own playlist is new
+        assert len(owner_server.created) == 1 and not owner_server.updated
+
+    def test_scheduled_pass_runs_once_per_week(self, db, user_yaml, fake_llm, monkeypatch):
+        add_tracks(sample_library())
+        monkeypatch.setattr(dw, "_listeners_slot", None)
+        monkeypatch.setattr(dw_listeners, "list_listeners", lambda client, days, now=None: [])
+        dw.save_settings({"enabled": True, "track_count": 5})
+        assert dw.run(FakeMedia(), "schedule")["success"]
+        settings = dw.load_settings()
+        assert not dw.is_due(settings)                         # listeners off: done for the week
+        dw.save_settings({"listeners": "active"})
+        settings = dw.load_settings()
+        assert dw.is_due(settings)                             # the listener pass is still owed
+        out = dw.run(FakeMedia(), "schedule")
+        assert out["listeners"] == [] and not dw.is_due(settings)
+        assert len(dw.list_runs(10)) == 1                      # the owner's playlist wasn't made twice

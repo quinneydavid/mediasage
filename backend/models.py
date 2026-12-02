@@ -993,6 +993,10 @@ class DiscoverWeeklySettingsRequest(BaseModel):
     next_theme: str | None = None           # wish for the next run's theme ("" clears it)
     lastfm_user: str | None = None
     lastfm_api_key: str | None = None
+    listeners: str | None = None            # off | active (other Plex users who listened lately)
+    listener_days: int | None = Field(None, ge=1, le=90)
+    listener_overrides: str | None = None   # "name=always, name=never" ("" clears)
+    listener_lastfm: str | None = None      # "name=lastfm_user, ..." ("" clears)
 
 
 class DiscoverWeeklyStatusResponse(BaseModel):
@@ -1005,6 +1009,14 @@ class DiscoverWeeklyStatusResponse(BaseModel):
     last_success_at: str | None = None
     playlist_id: str | None = None
     recent_themes: list[str] = []
+    listener_runs: list[dict[str, Any]] = []
+
+
+class DiscoverWeeklyListenersResponse(BaseModel):
+    """Other Plex users with music plays: who listened lately and who would get a playlist on the next run."""
+
+    days: int
+    listeners: list[dict[str, Any]]
 
 
 class DiscoverWeeklyRunResponse(BaseModel):

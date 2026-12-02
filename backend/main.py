@@ -34,6 +34,7 @@ from backend.models import (
     DiscoverWeeklyRunResponse,
     DiscoverWeeklySettingsRequest,
     DiscoverWeeklyStatusResponse,
+    DiscoverWeeklyListenersResponse,
     AlbumCandidate,
     AlbumPreviewResponse,
     AnalyzePromptFiltersRequest,
@@ -1860,6 +1861,39 @@ async def run_discover_weekly(
         return DiscoverWeeklyRunResponse(started=False, message="Discover Weekly is already running")
     asyncio.create_task(asyncio.to_thread(discover_weekly.run, media_client, "manual", (theme or "").strip() or None))
     return DiscoverWeeklyRunResponse(started=True, message="Generating this week's Discover Weekly")
+
+
+@app.get("/api/discover-weekly/listeners", response_model=DiscoverWeeklyListenersResponse)
+async def get_discover_weekly_listeners() -> DiscoverWeeklyListenersResponse:
+    """Other Plex users who ever played music: last play, and whether the next run makes them a playlist."""
+    media_client = get_current_media_client()
+    if not media_client or not media_client.is_connected():
+        raise HTTPException(status_code=503, detail="Media server not connected")
+    try:
+        data = await asyncio.to_thread(discover_weekly.preview_listeners, media_client)
+    except RuntimeError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return DiscoverWeeklyListenersResponse(**data)
+
+
+@app.post("/api/discover-weekly/listeners/run", response_model=DiscoverWeeklyRunResponse)
+async def run_discover_weekly_listeners(
+    scope: str = Query("active", pattern="^(active|all)$",
+                       description="active = listened lately; all = everyone who ever played music"),
+    name: str | None = Query(None, description="Only this Plex user"),
+) -> DiscoverWeeklyRunResponse:
+    """Make other listeners' playlists now (in the background); the owner's playlist is left alone."""
+    media_client = get_current_media_client()
+    if not media_client or not media_client.is_connected():
+        raise HTTPException(status_code=503, detail="Media server not connected")
+    if not get_llm_client():
+        raise HTTPException(status_code=400, detail="No AI provider configured")
+    if discover_weekly.status()["running"]:
+        return DiscoverWeeklyRunResponse(started=False, message="Discover Weekly is already running")
+    asyncio.create_task(asyncio.to_thread(discover_weekly.run, media_client, "manual", None, False, scope,
+                                          (name or "").strip() or None))
+    who = name or ("everyone who ever played music" if scope == "all" else "listeners active lately")
+    return DiscoverWeeklyRunResponse(started=True, message=f"Making Discover Weekly for {who}")
 
 
 @app.post("/api/discover-weekly/settings", response_model=DiscoverWeeklyStatusResponse)
