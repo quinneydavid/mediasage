@@ -137,6 +137,8 @@ Large libraries hide a lot of music you've never heard. Discover Weekly finds it
 
 Turn it on under **Settings → Discover Weekly** (day, time, size, mix, playlist name, optional Last.fm user and [API key](https://www.last.fm/api/account/create)), or use **Generate now**. A run takes about a minute on a local model (two AI calls; ~70K tokens for a ~390K-track library). A failed run retries hourly.
 
+**Everyone on your Plex server (optional).** With **Other listeners** on, each person who played music in the last 7 days (setting) also gets their own Discover Weekly, in their own Plex account, built from *their* play history: tracks *they* have never played. People who didn't listen that week are skipped and keep last week's playlist. MediaSage reads everyone's play history with your server token and gets each listener's own server token from plex.tv at run time to publish (not stored). The Last.fm API key is shared for artist tags, similar artists and top tracks; your own Last.fm history is never used for anyone else (give a listener their own Last.fm user to add theirs). **Show listeners** lists who would get one; **...for everyone who ever listened** makes a first playlist for everybody once. Plex only.
+
 ### Local Library Cache
 
 MediaSage syncs your music library to a local SQLite database. After a one-time sync (about 30 seconds to 2 minutes for 20,000 tracks), all library operations—filtering, counting, sending to AI—happen locally in milliseconds instead of waiting on the media server.
@@ -377,6 +379,10 @@ Environment variables are optional, for scripted or automated installs. A variab
 | `DISCOVER_WEEKLY_ORDER_BY_SOUND` | `false` keeps the AI's track order; by default (Plex) tracks are arranged so each flows into the next by sonic similarity and loudness |
 | `DISCOVER_WEEKLY_NEW_ARTIST_SHARE` | Share of tracks by artists you've never played, 0-1 (default: 0.7); the rest are unplayed albums by known artists |
 | `LASTFM_USER` / `LASTFM_API_KEY` | Optional Last.fm history and similar artists for Discover Weekly |
+| `DISCOVER_WEEKLY_LISTENERS` | `active` also makes a playlist for every other Plex user who listened lately (default `off`) |
+| `DISCOVER_WEEKLY_LISTENER_DAYS` | "Lately" for the above, in days (default 7) |
+| `DISCOVER_WEEKLY_LISTENER_OVERRIDES` | `name=always, name=never` (Plex user names) |
+| `DISCOVER_WEEKLY_LISTENER_LASTFM` | `name=lastfm_user, ...` - a listener's own Last.fm history (optional) |
 | `OLLAMA_URL` | Ollama server URL (default: `http://localhost:11434`) |
 | `OLLAMA_CONTEXT_WINDOW` | Override detected context window for Ollama (default: 32768) |
 | `CUSTOM_LLM_URL` | Custom OpenAI-compatible API base URL |
@@ -573,6 +579,8 @@ Interactive documentation available at `/docs` when running.
 | `/api/discover-weekly` | GET | Discover Weekly settings, next run, last run with picks and reasons |
 | `/api/discover-weekly/run` | POST | Generate this week's Discover Weekly now (background; `?theme=jazz` for a theme wish) |
 | `/api/discover-weekly/settings` | POST | Save Discover Weekly settings |
+| `/api/discover-weekly/listeners` | GET | Other Plex users who played music: last play, and whether the next run includes them |
+| `/api/discover-weekly/listeners/run` | POST | Make listeners' playlists now (`?scope=active` or `all`, `&name=` for one user) |
 | `/api/results` | GET | List saved result history |
 | `/api/results/{id}` | GET/DELETE | Get or delete a saved result |
 | `/api/plex/clients` | GET | List active Plex clients |
