@@ -537,7 +537,7 @@ class TestArchive:
 
 from backend import dw_listeners  # noqa: E402
 
-ANNA, BOB, GUEST = (dw_listeners.Listener(42, "Anna", None), dw_listeners.Listener(43, "Bob", None),
+SAM, BOB, GUEST = (dw_listeners.Listener(42, "Sam", None), dw_listeners.Listener(43, "Bob", None),
                     dw_listeners.Listener(44, "Guest", None))
 
 
@@ -553,25 +553,25 @@ def add_listener_plays(account_id, plays):
 class TestListeners:
     def test_who_gets_a_playlist(self, user_yaml):
         overrides = dw_listeners.parse_pairs("guest=never, Bob=always")
-        chosen = dw.select_listeners([ANNA, GUEST], [ANNA, BOB, GUEST], overrides)
-        assert {x.name for x in chosen} == {"Anna", "Bob"}          # active minus never, plus always
-        assert dw.select_listeners([], [ANNA, BOB], {}, only="bob") == [BOB]
+        chosen = dw.select_listeners([SAM, GUEST], [SAM, BOB, GUEST], overrides)
+        assert {x.name for x in chosen} == {"Sam", "Bob"}          # active minus never, plus always
+        assert dw.select_listeners([], [SAM, BOB], {}, only="bob") == [BOB]
         with pytest.raises(ValueError):
-            dw.save_settings({"listener_overrides": "anna=sometimes"})
+            dw.save_settings({"listener_overrides": "sam=sometimes"})
 
     def test_never_played_means_by_that_listener(self, db):
         add_tracks(sample_library())
         add_listener_plays(42, [("Overmono0", 3), ("Overmono1", 1)])
         view = dw.load_library(account_id=42)
         assert dict(view.artist_plays) == {"overmono": 4}
-        assert len(view.unplayed["radiohead"]) == 7                 # the owner's plays don't count for Anna
+        assert len(view.unplayed["radiohead"]) == 7                 # the owner's plays don't count for Sam
         assert [t["rating_key"] for t in view.unplayed["overmono"]] == ["Overmono2"]
 
     def test_lastfm_shared_key_but_never_the_owners_scrobbles(self, user_yaml):
-        dw.save_settings({"lastfm_user": "owner_fm", "lastfm_api_key": "k" * 32, "listener_lastfm": "anna=anna_fm"})
+        dw.save_settings({"lastfm_user": "owner_fm", "lastfm_api_key": "k" * 32, "listener_lastfm": "sam=sam_fm"})
         settings = dw.load_settings()
         assert dw._lastfm_client(settings).user == "owner_fm"
-        assert dw._lastfm_client(settings, ANNA).user == "anna_fm"
+        assert dw._lastfm_client(settings, SAM).user == "sam_fm"
         bob = dw._lastfm_client(settings, BOB)
         assert bob.api_key == "k" * 32 and bob.user == ""
 
@@ -580,24 +580,24 @@ class TestListeners:
         add_tracks(sample_library())
         add_listener_plays(42, [("rh0", 5)])
         dw.save_settings({"enabled": True, "track_count": 5, "listeners": "active"})
-        annas_server = FakeMedia()
+        sams_server = FakeMedia()
 
         def listener_client(client, listener):
             if listener.name == "Bob":
                 raise RuntimeError("no token for Bob")
-            return annas_server
+            return sams_server
 
-        monkeypatch.setattr(dw_listeners, "list_listeners", lambda client, days, now=None: [ANNA, BOB])
+        monkeypatch.setattr(dw_listeners, "list_listeners", lambda client, days, now=None: [SAM, BOB])
         monkeypatch.setattr(dw_listeners, "sync_plays", lambda client, account_id: 1)
         monkeypatch.setattr(dw_listeners, "listener_client", listener_client)
         owner_server = FakeMedia()
 
         out = dw.run(owner_server, "manual", owner=False, listeners="active")
         results = {r["listener"]: r for r in out["listeners"]}
-        assert results["Anna"]["success"] and not results["Bob"]["success"]
-        assert len(annas_server.created) == 1 and not owner_server.created      # in Anna's account only
+        assert results["Sam"]["success"] and not results["Bob"]["success"]
+        assert len(sams_server.created) == 1 and not owner_server.created      # in their account only
         assert dw.list_runs(account=None) == []                                 # owner history untouched
-        assert {r["listener"]: r["status"] for r in dw.status()["listener_runs"]} == {"Anna": "success",
+        assert {r["listener"]: r["status"] for r in dw.status()["listener_runs"]} == {"Sam": "success",
                                                                                      "Bob": "error"}
         assert dw.run(owner_server, "manual")["success"]                        # owner's own playlist is new
         assert len(owner_server.created) == 1 and not owner_server.updated

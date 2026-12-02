@@ -25,7 +25,7 @@ class Listener:
 
 
 def parse_pairs(text: str) -> dict[str, str]:
-    """'anna=annafm, chris=chrisfm' -> {'anna': 'annafm', 'chris': 'chrisfm'} (names lowercased)."""
+    """'sam=samfm, alex=alexfm' -> {'sam': 'samfm', 'alex': 'alexfm'} (names lowercased)."""
     out: dict[str, str] = {}
     for part in (text or "").split(","):
         name, sep, value = part.partition("=")
