@@ -3487,8 +3487,12 @@ const DW_FIELDS = {
     listener_overrides: 'dw-listener-overrides', listener_lastfm: 'dw-listener-lastfm',
 };
 
-function renderDiscoverWeekly(data) {
-    const s = data.settings;
+function renderDiscoverWeekly(data, fillForm = true) {
+    if (fillForm) fillDiscoverWeeklyForm(data.settings);
+    renderDiscoverWeeklyStatus(data);
+}
+
+function fillDiscoverWeeklyForm(s) {
     document.getElementById('dw-enabled').checked = s.enabled;
     document.getElementById('dw-day').value = s.day;
     document.getElementById('dw-time').value = s.time;
@@ -3513,7 +3517,10 @@ function renderDiscoverWeekly(data) {
         el.disabled = s.env_locked.includes(name);
         el.title = el.disabled ? 'Set by an environment variable' : '';
     }
+}
 
+// Status line and buttons only: the progress poll must not overwrite settings the user is still editing.
+function renderDiscoverWeeklyStatus(data) {
     const parts = [];
     if (data.running) {
         parts.push('Generating this week\'s playlist…');
@@ -3543,13 +3550,13 @@ function renderDiscoverWeekly(data) {
     }
 
     clearTimeout(_dwPollTimer);
-    if (data.running) _dwPollTimer = setTimeout(loadDiscoverWeekly, 5000);
+    if (data.running) _dwPollTimer = setTimeout(() => loadDiscoverWeekly(false), 5000);
 }
 
-async function loadDiscoverWeekly() {
+async function loadDiscoverWeekly(fillForm = true) {
     try {
         const resp = await fetch('/api/discover-weekly');
-        if (resp.ok) renderDiscoverWeekly(await resp.json());
+        if (resp.ok) renderDiscoverWeekly(await resp.json(), fillForm);
     } catch (error) {
         console.warn('Discover Weekly status unavailable:', error);
     }
@@ -3595,7 +3602,7 @@ async function runDiscoverWeekly() {
         const data = await resp.json();
         if (!resp.ok) throw new Error(data.detail || 'Failed to start');
         showSuccess(data.message);
-        loadDiscoverWeekly();
+        loadDiscoverWeekly(false);
     } catch (error) {
         showError('Discover Weekly: ' + error.message);
     }
@@ -3636,7 +3643,7 @@ async function runDwListeners(scope, name) {
         if (!resp.ok) throw new Error(data.detail || 'Failed to start');
         showSuccess(data.message);
         clearTimeout(_dwPollTimer);
-        _dwPollTimer = setTimeout(loadDiscoverWeekly, 1000);
+        _dwPollTimer = setTimeout(() => loadDiscoverWeekly(false), 1000);
     } catch (error) {
         showError('Discover Weekly: ' + error.message);
     }
